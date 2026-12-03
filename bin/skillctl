@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # skillctl: per-project skill linking.
-# Library (one real copy of each skill): ~/.agents/skills
-# Global Claude Code folder (should hold no skill symlinks): ~/.claude/skills
+# Library (one real copy of each skill): ~/.agents/skills (SKILLCTL_LIB)
+# Global Claude Code folder (should hold no skill symlinks): ~/.claude/skills (SKILLCTL_GLOBAL)
 # Project links: ./.claude/skills/<name> -> library
 set -euo pipefail
 
-LIB="$HOME/.agents/skills"
-GLOBAL="$HOME/.claude/skills"
+LIB="${SKILLCTL_LIB:-$HOME/.agents/skills}"
+GLOBAL="${SKILLCTL_GLOBAL:-$HOME/.claude/skills}"
+PROJECTS="${SKILLCTL_PROJECTS:-$HOME/projects}"
 PROJ=".claude/skills"
 
 usage() {
@@ -17,7 +18,18 @@ skillctl add <name>...               link library skills into this project
 skillctl remove <name>...            unlink skills from this project (library untouched)
 skillctl uninstall <name>... [-y]    delete from library (asks first), unlink here, warn about other projects
 skillctl list                        show library skills, project links, global leftovers
+skillctl help                        show this help
+
+env: SKILLCTL_LIB (~/.agents/skills), SKILLCTL_GLOBAL (~/.claude/skills),
+     SKILLCTL_PROJECTS (~/projects, searched by uninstall)
 EOF
+}
+
+# Reject names that are empty, ".", ".." or contain "/".
+valid_name() {
+  case "$1" in
+    ""|.|..|*/*) echo "error: bad name '$1'" >&2; return 1 ;;
+  esac
 }
 
 # Print symlinks in ~/.claude/skills that point into the library.
@@ -38,8 +50,11 @@ global_leftovers() {
 }
 
 cmd_prune() {
-  local dry=0
-  [ "${1:-}" = "--dry-run" ] && dry=1
+  local dry=0 a
+  # strict: a typo like --dryrun must not fall through to a real prune
+  for a in "$@"; do
+    if [ "$a" = "--dry-run" ]; then dry=1; else echo "usage: skillctl prune [--dry-run]" >&2; exit 1; fi
+  done
   local found=0 p n
   while IFS= read -r p; do
     [ -n "$p" ] || continue
@@ -75,6 +90,7 @@ cmd_add() {
   local n rc=0
   mkdir -p "$PROJ"
   for n in "$@"; do
+    valid_name "$n" || { rc=1; continue; }
     if [ ! -f "$LIB/$n/SKILL.md" ]; then
       echo "error: '$n' not in library ($LIB)" >&2; rc=1; continue
     fi
@@ -95,6 +111,7 @@ cmd_remove() {
   [ $# -ge 1 ] || { echo "usage: skillctl remove <name>..." >&2; exit 1; }
   local n rc=0
   for n in "$@"; do
+    valid_name "$n" || { rc=1; continue; }
     if [ -L "$PROJ/$n" ]; then
       rm "$PROJ/$n"; echo "unlinked: $n"
     elif [ -e "$PROJ/$n" ]; then
@@ -115,21 +132,24 @@ cmd_uninstall() {
 
   local n rc=0
   for n in "${names[@]}"; do
-    case "$n" in */*|.|..|"") echo "error: bad name '$n'" >&2; rc=1; continue ;; esac
+    valid_name "$n" || { rc=1; continue; }
     if [ ! -d "$LIB/$n" ] || [ -L "$LIB/$n" ]; then
       echo "error: '$n' is not a real directory in $LIB, nothing to uninstall" >&2; rc=1; continue
     fi
 
-    # other projects that still link it (searched under ~/projects, not deleted)
-    local others
-    others=$(find "$HOME/projects" -name node_modules -prune -o -type l -lname "$LIB/$n" -print 2>/dev/null \
+    # other projects that still link it (searched under $PROJECTS, not deleted)
+    local others o
+    others=$(find "$PROJECTS" -name node_modules -prune -o -type l -lname "$LIB/$n" -print 2>/dev/null \
              | grep -vxF "$(pwd)/$PROJ/$n" || true)
     if [ -n "$others" ]; then
       echo "still linked elsewhere (these will dangle; run 'skillctl remove $n' in each project):"
-      printf '  %s\n' $others
+      while IFS= read -r o; do printf '  %s\n' "$o"; done <<< "$others"
     fi
 
     if [ "$yes" = 0 ]; then
+      if ! (exec < /dev/tty) 2>/dev/null; then
+        echo "no terminal: pass -y to confirm" >&2; exit 1
+      fi
       read -r -p "Delete '$n' from the library permanently? [y/N] " ans < /dev/tty
       case "$ans" in y|Y|yes) ;; *) echo "skipped: $n"; continue ;; esac
     fi
@@ -141,7 +161,7 @@ cmd_uninstall() {
     npx --yes skills remove "$n" -g -y >/dev/null 2>&1 || true
     # fallback: delete the library copy if the installer left it
     if [ -d "$LIB/$n" ] && [ ! -L "$LIB/$n" ] && [ -f "$LIB/$n/SKILL.md" ]; then
-      rm -r "$LIB/$n"
+      rm -r "${LIB:?}/$n"
     fi
     if [ -e "$LIB/$n" ]; then
       echo "error: $LIB/$n still exists" >&2; rc=1
@@ -173,20 +193,21 @@ cmd_list() {
     echo "broken links (run: skillctl remove <name>):"
     printf '  %s\n' "${broken[@]}"
   fi
-  local left
+  local left l
   left=$(global_leftovers)
   if [ -n "$left" ]; then
     echo "global leftovers (run: skillctl prune):"
-    printf '  %s\n' $left
+    while IFS= read -r l; do printf '  %s\n' "$l"; done <<< "$left"
   fi
 }
 
 case "${1:-}" in
+  -h|--help|help) usage; exit 0 ;;
   install) shift; cmd_install "$@" ;;
   prune)   shift; cmd_prune "$@" ;;
   add)     shift; cmd_add "$@" ;;
   remove)  shift; cmd_remove "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;
   list|ls) shift; cmd_list ;;
-  *) usage; exit 1 ;;
+  *) usage >&2; exit 1 ;;
 esac
